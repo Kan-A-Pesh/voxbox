@@ -374,7 +374,8 @@ pub fn set_hotkey(
     let accelerator = accelerator.filter(|a| !a.trim().is_empty());
     let bindings = {
         let mut store = state.store.lock();
-        store.set_hotkey(action, accelerator)?;
+        // The AI catalog is read under the lock, and only to bind a voice.
+        store.set_hotkey(action, accelerator, |dir| state.ai_models_in(dir))?;
         store.hotkeys.clone()
     };
     state.refresh_hotkeys();
@@ -439,13 +440,25 @@ pub fn delete_ai_model(app: AppHandle, state: State<'_, AppState>, id: String) -
             "les voix IA fournies avec VoxBox ne peuvent pas être supprimées",
         )));
     }
-    state.store.lock().forget_ai_model(&id)?;
+    let dir = state.model_dir(&model);
+    let removed = {
+        // Voices, shortcuts and folder go under one store lock: set_hotkey reads
+        // the AI catalog under the same lock, so it never binds a model whose
+        // voices are forgotten but whose folder is still there.
+        let mut store = state.store.lock();
+        store.forget_ai_model(&id)?;
+        fs::remove_dir_all(&dir).map_err(|e| {
+            AppError::Other(format!("suppression impossible de {} : {e}", dir.display()))
+        })
+    };
+    // The voices and shortcuts are forgotten even if the folder stayed: the
+    // engine and the UI follow them before the folder error is reported.
     state.refresh_hotkeys();
     state.apply_voice()?;
-    let dir = state.model_dir(&model);
-    fs::remove_dir_all(&dir).map_err(|e| {
-        AppError::Other(format!("suppression impossible de {} : {e}", dir.display()))
-    })?;
+    if let Err(e) = removed {
+        state.emit_snapshot(&app);
+        return Err(e);
+    }
     state.emit_snapshot(&app);
     Ok(())
 }

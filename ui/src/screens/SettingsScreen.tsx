@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useId, useState } from "react";
-import type { AiBackend, DeviceInfo, DeviceSelection, Devices, HotkeyAction } from "../ipc/contract";
+import type { AiBackend, DeviceInfo, DeviceSelection, Devices, HotkeyAction, HotkeyBinding } from "../ipc/contract";
 import { errorMessage, useVox } from "../state/store";
 import { useUpdates } from "../state/updates";
 import { useAiPack } from "../state/aiPack";
-import { acceleratorFor, conflictFor, describeAction, reconcileSoundHotkeys } from "../lib/hotkeys";
+import { acceleratorFor, conflictFor, describeAction, hotkeyBatchInOrder, liveBindings, reconcileSoundHotkeys, setHotkeyInOrder } from "../lib/hotkeys";
 import { ErrorPanel, Slider, Toggle } from "../components/Controls";
 import { HotkeyCapture } from "../components/HotkeyCapture";
+import { PixelIcon } from "../components/PixelIcon";
 import { RvcSettings } from "./voices/RvcSettings";
 
 const GLOBAL_ACTIONS: { action: HotkeyAction; hint: string }[] = [
@@ -47,10 +48,66 @@ export function SettingsScreen() {
   const setDevice = (key: keyof DeviceSelection, value: string | null) =>
     patchSettings({ devices: { ...settings.devices, [key]: value } });
 
+  const sendHotkey = (action: HotkeyAction, accelerator: string | null) =>
+    setHotkeyInOrder(backend, (a, acc) => call("set_hotkey", { action: a, accelerator: acc }), action, accelerator);
+  const applyHotkeys = (next: HotkeyBinding[]) =>
+    setSnapshot((s) => {
+      const hotkeys = liveBindings(next, s);
+      return { ...s, hotkeys, sounds: reconcileSoundHotkeys(s.sounds, hotkeys) };
+    });
+
   async function bind(action: HotkeyAction, accelerator: string | null) {
-    const next = await call("set_hotkey", { action, accelerator });
-    if (next) setSnapshot((s) => ({ ...s, hotkeys: next, sounds: reconcileSoundHotkeys(s.sounds, next) }));
+    const next = await sendHotkey(action, accelerator);
+    if (next) applyHotkeys(next);
   }
+
+  const boundVoiceIds = hotkeys.flatMap((h) => (h.action.type === "voice" ? [h.action.id] : []));
+  const [clearingVoices, setClearingVoices] = useState(false);
+  // Closed by default: the list grows with every voice.
+  const [voicesOpen, setVoicesOpen] = useState(false);
+  const voicesListId = useId();
+  // One queued operation: the voices to clear are read from the app once every
+  // write sent before has landed, and edits made meanwhile wait behind it. The
+  // removals run one at a time and stop at the first refusal (its error is shown).
+  async function clearVoiceHotkeys() {
+    setClearingVoices(true);
+    try {
+      await hotkeyBatchInOrder(backend, async () => {
+        const current = await call("get_snapshot", {});
+        if (!current) return;
+        applyHotkeys(current.hotkeys);
+        for (const h of current.hotkeys) {
+          if (h.action.type !== "voice") continue;
+          const next = await call("set_hotkey", { action: h.action, accelerator: null });
+          if (!next) return;
+          applyHotkeys(next);
+        }
+      });
+    } finally {
+      setClearingVoices(false);
+    }
+  }
+
+  const hotkeyRow = (action: HotkeyAction, key: string, hint?: string, shown?: string) => {
+    const label = describeAction(action, snapshot);
+    return (
+      <li key={key} className="hk-row">
+        <span className="hk-row__text">
+          <span className="hk-row__label">{shown ?? label}</span>
+          {hint ? <span className="hint">{hint}</span> : null}
+        </span>
+        <HotkeyCapture
+          label={`Raccourci pour ${label}`}
+          value={acceleratorFor(hotkeys, action)}
+          onChange={(acc) => void bind(action, acc)}
+          conflict={(acc) => {
+            const c = conflictFor(hotkeys, action, acc);
+            return c ? `Pris par ${describeAction(c.action, snapshot)} : réassigné ici.` : null;
+          }}
+        />
+      </li>
+    );
+  };
 
   return (
     <section className="page page--narrow" aria-labelledby="settings-title">
@@ -186,30 +243,38 @@ export function SettingsScreen() {
       <section className="settings-section" aria-labelledby="set-hotkeys">
         <div>
           <h2 className="section-title" id="set-hotkeys">Raccourcis</h2>
-          <p className="hint">Ils marchent même en jeu. Les raccourcis des sons se règlent sur leur fiche.</p>
+          <p className="hint">Ils marchent même en jeu. Clique sur un raccourci pour le changer, la croix le retire. Les raccourcis des sons se règlent sur leur fiche.</p>
         </div>
         <ul className="hk-list">
-          {GLOBAL_ACTIONS.map(({ action, hint }) => {
-            const label = describeAction(action, snapshot);
-            return (
-              <li key={action.type} className="hk-row">
-                <span className="hk-row__text">
-                  <span className="hk-row__label">{label}</span>
-                  <span className="hint">{hint}</span>
-                </span>
-                <HotkeyCapture
-                  label={`Raccourci pour ${label}`}
-                  value={acceleratorFor(hotkeys, action)}
-                  onChange={(acc) => bind(action, acc)}
-                  conflict={(acc) => {
-                    const c = conflictFor(hotkeys, action, acc);
-                    return c ? `Pris par ${describeAction(c.action, snapshot)} : réassigné ici.` : null;
-                  }}
-                />
-              </li>
-            );
-          })}
+          {GLOBAL_ACTIONS.map(({ action, hint }) => hotkeyRow(action, action.type, hint))}
         </ul>
+        <div className="section-head">
+          <h3 className="section-title hk-voices__title" id="set-hotkeys-voices">
+            <button
+              type="button"
+              className="hk-voices__toggle"
+              aria-expanded={voicesOpen}
+              aria-controls={voicesOpen ? voicesListId : undefined}
+              onClick={() => setVoicesOpen((open) => !open)}
+            >
+              <PixelIcon name={voicesOpen ? "up" : "down"} scale={1} />
+              Voix
+              <span className="hk-voices__count">
+                {boundVoiceIds.length} raccourci{boundVoiceIds.length > 1 ? "s" : ""} sur {snapshot.voices.length} voix
+              </span>
+            </button>
+          </h3>
+          {boundVoiceIds.length > 0 ? (
+            <button type="button" className="link-btn" disabled={clearingVoices} onClick={() => void clearVoiceHotkeys()}>
+              Retirer tous les raccourcis des voix
+            </button>
+          ) : null}
+        </div>
+        {voicesOpen ? (
+          <ul className="hk-list" id={voicesListId} aria-label="Voix">
+            {snapshot.voices.map((v) => hotkeyRow({ type: "voice", id: v.id }, v.id, undefined, v.name))}
+          </ul>
+        ) : null}
       </section>
 
       <section className="settings-section" aria-labelledby="set-ai">
