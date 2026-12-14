@@ -20,6 +20,11 @@ pub enum StoreError {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("suppression impossible de {path} : {source}")]
+    DeleteModel {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("voix introuvable : {0}")]
     VoiceNotFound(String),
     #[error(
@@ -447,7 +452,23 @@ impl Store {
         self.save_voices()
     }
 
-    /// Removes every voice that runs the given AI model.
+    /// Deletes a user AI model as one step under the store lock, so a
+    /// concurrent `set_hotkey` sees the model either fully present or fully
+    /// gone: its voices and shortcuts are forgotten (saved to disk first), then
+    /// its folder is removed. If saving fails nothing changed and the folder is
+    /// kept, so a retry works; if only the folder removal fails, the model stays
+    /// usable without its old shortcuts.
+    pub fn delete_ai_model(&mut self, model_id: &str, dir: &Path) -> Result<(), StoreError> {
+        self.forget_ai_model(model_id)?;
+        fs::remove_dir_all(dir).map_err(|source| StoreError::DeleteModel {
+            path: dir.to_path_buf(),
+            source,
+        })
+    }
+
+    /// Removes every voice that runs the given AI model. The new tables are
+    /// written before they replace the ones in memory: after a failed save,
+    /// memory still matches what a later save would write.
     pub fn forget_ai_model(&mut self, model_id: &str) -> Result<(), StoreError> {
         let ids: Vec<String> = self
             .custom_voices
@@ -456,15 +477,24 @@ impl Store {
             .map(|v| v.id.clone())
             .chain(std::iter::once(ai_preset_id(model_id)))
             .collect();
-        self.custom_voices.retain(|v| !ids.contains(&v.id));
-        self.hotkeys
-            .retain(|h| !matches!(&h.action, HotkeyAction::Voice { id } if ids.contains(id)));
-        if ids.contains(&self.settings.active_voice_id) {
-            self.settings.active_voice_id = AppSettings::default().active_voice_id;
-            self.save_settings()?;
+        let mut voices = self.custom_voices.clone();
+        voices.retain(|v| !ids.contains(&v.id));
+        let mut hotkeys = self.hotkeys.clone();
+        hotkeys.retain(|h| !matches!(&h.action, HotkeyAction::Voice { id } if ids.contains(id)));
+        let settings = ids.contains(&self.settings.active_voice_id).then(|| {
+            let mut next = self.settings.clone();
+            next.active_voice_id = AppSettings::default().active_voice_id;
+            next
+        });
+        write_json(&self.dir.join(HOTKEYS), &hotkeys)?;
+        self.hotkeys = hotkeys;
+        write_json(&self.dir.join(VOICES), &voices)?;
+        self.custom_voices = voices;
+        if let Some(next) = settings {
+            write_json(&self.dir.join(SETTINGS), &next)?;
+            self.settings = next;
         }
-        self.save_hotkeys()?;
-        self.save_voices()
+        Ok(())
     }
 
     pub fn public_sounds(&self) -> Vec<Sound> {
@@ -558,10 +588,9 @@ impl Store {
         if accelerator.is_some() {
             match &action {
                 // The AI catalog is read here, under the store lock, and only to
-                // bind a voice: AI model deletion holds the same lock while it
-                // forgets the model and removes its folder (see
-                // `commands::delete_ai_model`), so a model cannot vanish between
-                // this check and the commit.
+                // bind a voice: AI model deletion holds the same lock (see
+                // `delete_ai_model`), so a model cannot vanish between this check
+                // and the commit.
                 HotkeyAction::Voice { id }
                     if self
                         .find_voice(id, &ai_catalog(&self.models_dir()))
@@ -848,9 +877,7 @@ mod tests {
         };
         s.set_hotkey(voice.clone(), Some("F20".into()), catalog)
             .unwrap();
-        // What commands::delete_ai_model does under the store lock.
-        s.forget_ai_model("m1").unwrap();
-        fs::remove_dir_all(&model_dir).unwrap();
+        s.delete_ai_model("m1", &model_dir).unwrap();
         assert!(
             s.hotkey_for(&voice).is_none(),
             "deletion drops its shortcut"
@@ -869,6 +896,57 @@ mod tests {
         s.set_hotkey(voice, None, never).unwrap();
         s.set_hotkey(HotkeyAction::StopAllSounds, Some("F9".into()), never)
             .unwrap();
+    }
+
+    #[test]
+    fn failed_ai_model_cleanup_keeps_the_model_and_allows_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let model_dir = s.models_dir().join("m1");
+        fs::create_dir_all(&model_dir).unwrap();
+        let catalog = |models: &Path| -> Vec<AiModelMeta> {
+            if models.join("m1").exists() {
+                vec![AiModelMeta {
+                    id: "m1".into(),
+                    name: "M1".into(),
+                    model_sample_rate: 40000,
+                    has_index: false,
+                    builtin: false,
+                    license: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        };
+        let voice = HotkeyAction::Voice {
+            id: ai_preset_id("m1"),
+        };
+        s.set_hotkey(voice.clone(), Some("F20".into()), catalog)
+            .unwrap();
+        fs::create_dir(dir.path().join("hotkeys.json.tmp")).unwrap();
+        assert!(s.delete_ai_model("m1", &model_dir).is_err());
+        assert!(model_dir.exists(), "the model folder is kept");
+        assert_eq!(
+            s.hotkey_for(&voice).as_deref(),
+            Some("F20"),
+            "memory unchanged"
+        );
+        assert_eq!(
+            Store::open(dir.path())
+                .unwrap()
+                .hotkey_for(&voice)
+                .as_deref(),
+            Some("F20"),
+            "disk unchanged"
+        );
+        fs::remove_dir(dir.path().join("hotkeys.json.tmp")).unwrap();
+        s.delete_ai_model("m1", &model_dir).unwrap();
+        assert!(!model_dir.exists());
+        assert!(s.hotkey_for(&voice).is_none());
+        assert!(Store::open(dir.path())
+            .unwrap()
+            .hotkey_for(&voice)
+            .is_none());
     }
 
     #[test]
