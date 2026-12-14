@@ -545,27 +545,56 @@ impl Store {
     /// Binds (or with `None` unbinds) an action. An accelerator belongs to one
     /// action: binding it here moves it away from its previous owner, as the UI
     /// announces ("réassigné ici").
+    ///
+    /// Binding a voice or sound that no longer exists is refused before any
+    /// other binding is touched (a request queued in the UI can arrive after
+    /// its target was deleted). Unbinding stays idempotent.
     pub fn set_hotkey(
         &mut self,
         action: HotkeyAction,
         accelerator: Option<String>,
+        ai_catalog: impl FnOnce(&Path) -> Vec<AiModelMeta>,
     ) -> Result<(), StoreError> {
+        if accelerator.is_some() {
+            match &action {
+                // The AI catalog is read here, under the store lock, and only to
+                // bind a voice: AI model deletion holds the same lock while it
+                // forgets the model and removes its folder (see
+                // `commands::delete_ai_model`), so a model cannot vanish between
+                // this check and the commit.
+                HotkeyAction::Voice { id }
+                    if self
+                        .find_voice(id, &ai_catalog(&self.models_dir()))
+                        .is_none() =>
+                {
+                    return Err(StoreError::VoiceNotFound(id.clone()));
+                }
+                HotkeyAction::Sound { id } if !self.sounds.iter().any(|s| &s.sound.id == id) => {
+                    return Err(StoreError::SoundNotFound(id.clone()));
+                }
+                _ => {}
+            }
+        }
+        // Built aside and saved first: a failed save leaves the table in memory
+        // untouched, so a later successful write cannot persist this change.
+        let mut next = self.hotkeys.clone();
         if let Some(acc) = &accelerator {
             let parsed = parse_accelerator(acc).map_err(|e| StoreError::InvalidHotkey {
                 accelerator: acc.clone(),
                 reason: e.to_string(),
             })?;
-            self.hotkeys
-                .retain(|h| parse_accelerator(&h.accelerator).ok() != Some(parsed));
+            next.retain(|h| parse_accelerator(&h.accelerator).ok() != Some(parsed));
         }
-        self.hotkeys.retain(|h| h.action != action);
+        next.retain(|h| h.action != action);
         if let Some(acc) = accelerator {
-            self.hotkeys.push(HotkeyBinding {
+            next.push(HotkeyBinding {
                 action,
                 accelerator: acc,
             });
         }
-        self.save_hotkeys()
+        write_json(&self.dir.join(HOTKEYS), &next)?;
+        self.hotkeys = next;
+        Ok(())
     }
 }
 
@@ -671,8 +700,12 @@ mod tests {
             });
             s.save_settings().unwrap();
             s.add_sound(sound("a")).unwrap();
-            s.set_hotkey(HotkeyAction::Sound { id: "a".into() }, Some("F13".into()))
-                .unwrap();
+            s.set_hotkey(
+                HotkeyAction::Sound { id: "a".into() },
+                Some("F13".into()),
+                |_| Vec::new(),
+            )
+            .unwrap();
         }
         let s = Store::open(dir.path()).unwrap();
         assert!(s.settings.monitor);
@@ -734,8 +767,12 @@ mod tests {
             })
             .unwrap();
         s.settings.active_voice_id = v.id.clone();
-        s.set_hotkey(HotkeyAction::Voice { id: v.id.clone() }, Some("F20".into()))
-            .unwrap();
+        s.set_hotkey(
+            HotkeyAction::Voice { id: v.id.clone() },
+            Some("F20".into()),
+            |_| Vec::new(),
+        )
+        .unwrap();
         s.delete_voice(&v.id).unwrap();
         assert_eq!(s.settings.active_voice_id, "villager");
         assert!(s.hotkey_for(&HotkeyAction::Voice { id: v.id }).is_none());
@@ -754,11 +791,123 @@ mod tests {
     }
 
     #[test]
+    fn binding_a_deleted_target_is_refused_and_keeps_the_previous_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        assert!(matches!(
+            s.set_hotkey(
+                HotkeyAction::Voice { id: "gone".into() },
+                Some("Ctrl+Alt+V".into()),
+                |_| Vec::new()
+            ),
+            Err(StoreError::VoiceNotFound(_))
+        ));
+        assert!(matches!(
+            s.set_hotkey(
+                HotkeyAction::Sound { id: "gone".into() },
+                Some("Ctrl+Alt+V".into()),
+                |_| Vec::new()
+            ),
+            Err(StoreError::SoundNotFound(_))
+        ));
+        assert_eq!(
+            s.hotkey_for(&HotkeyAction::ToggleVoice).as_deref(),
+            Some("Ctrl+Alt+V"),
+            "the previous owner keeps its shortcut"
+        );
+        // Unbinding a missing target stays a harmless no-op.
+        s.set_hotkey(HotkeyAction::Voice { id: "gone".into() }, None, |_| {
+            Vec::new()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn deleted_ai_model_cannot_be_bound_and_unbinding_skips_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let model_dir = s.models_dir().join("m1");
+        fs::create_dir_all(&model_dir).unwrap();
+        // The catalog as read from disk at the moment it is asked for.
+        let catalog = |models: &Path| -> Vec<AiModelMeta> {
+            if models.join("m1").exists() {
+                vec![AiModelMeta {
+                    id: "m1".into(),
+                    name: "M1".into(),
+                    model_sample_rate: 40000,
+                    has_index: false,
+                    builtin: false,
+                    license: None,
+                }]
+            } else {
+                Vec::new()
+            }
+        };
+        let voice = HotkeyAction::Voice {
+            id: ai_preset_id("m1"),
+        };
+        s.set_hotkey(voice.clone(), Some("F20".into()), catalog)
+            .unwrap();
+        // What commands::delete_ai_model does under the store lock.
+        s.forget_ai_model("m1").unwrap();
+        fs::remove_dir_all(&model_dir).unwrap();
+        assert!(
+            s.hotkey_for(&voice).is_none(),
+            "deletion drops its shortcut"
+        );
+        assert!(matches!(
+            s.set_hotkey(voice.clone(), Some("Ctrl+Alt+V".into()), catalog),
+            Err(StoreError::VoiceNotFound(_))
+        ));
+        assert_eq!(
+            s.hotkey_for(&HotkeyAction::ToggleVoice).as_deref(),
+            Some("Ctrl+Alt+V"),
+            "the previous owner keeps its shortcut"
+        );
+        // Unbinding (and non-voice actions) never read the catalog.
+        let never = |_: &Path| -> Vec<AiModelMeta> { panic!("catalog read") };
+        s.set_hotkey(voice, None, never).unwrap();
+        s.set_hotkey(HotkeyAction::StopAllSounds, Some("F9".into()), never)
+            .unwrap();
+    }
+
+    #[test]
+    fn failed_hotkey_save_leaves_bindings_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path()).unwrap();
+        let before = s.hotkeys.clone();
+        let voice = before
+            .iter()
+            .find(|h| matches!(h.action, HotkeyAction::Voice { .. }))
+            .unwrap()
+            .action
+            .clone();
+        // The atomic write goes through hotkeys.json.tmp: a directory there makes it fail.
+        fs::create_dir(dir.path().join("hotkeys.json.tmp")).unwrap();
+        assert!(s.set_hotkey(voice.clone(), None, |_| Vec::new()).is_err());
+        assert_eq!(s.hotkeys, before, "nothing changed in memory");
+        fs::remove_dir(dir.path().join("hotkeys.json.tmp")).unwrap();
+        s.set_hotkey(HotkeyAction::StopAllSounds, Some("F9".into()), |_| {
+            Vec::new()
+        })
+        .unwrap();
+        let reloaded = Store::open(dir.path()).unwrap();
+        assert!(
+            reloaded.hotkey_for(&voice).is_some(),
+            "the failed removal was not persisted by the next write"
+        );
+    }
+
+    #[test]
     fn hotkeys_are_validated_and_reassigned() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(dir.path()).unwrap();
         assert!(matches!(
-            s.set_hotkey(HotkeyAction::StopAllSounds, Some("Ctrl+Nope".into())),
+            s.set_hotkey(
+                HotkeyAction::StopAllSounds,
+                Some("Ctrl+Nope".into()),
+                |_| Vec::new()
+            ),
             Err(StoreError::InvalidHotkey { .. })
         ));
         assert_eq!(
@@ -767,8 +916,12 @@ mod tests {
             "invalid input leaves the binding untouched"
         );
         // Ctrl+Alt+V belongs to ToggleVoice by default; the same chord spelled differently moves it.
-        s.set_hotkey(HotkeyAction::StopAllSounds, Some("alt+ctrl+v".into()))
-            .unwrap();
+        s.set_hotkey(
+            HotkeyAction::StopAllSounds,
+            Some("alt+ctrl+v".into()),
+            |_| Vec::new(),
+        )
+        .unwrap();
         assert_eq!(
             s.hotkey_for(&HotkeyAction::StopAllSounds).as_deref(),
             Some("alt+ctrl+v")
@@ -820,13 +973,21 @@ mod tests {
         let mut s = Store::open(dir.path()).unwrap();
         s.add_sound(sound("a")).unwrap();
         s.add_sound(sound("b")).unwrap();
-        s.set_hotkey(HotkeyAction::Sound { id: "a".into() }, Some("F13".into()))
-            .unwrap();
+        s.set_hotkey(
+            HotkeyAction::Sound { id: "a".into() },
+            Some("F13".into()),
+            |_| Vec::new(),
+        )
+        .unwrap();
         let mut a = s.public_sounds()[0].clone();
         assert_eq!(a.hotkey.as_deref(), Some("F13"));
         // F13 moves to sound B; A's copy in the UI still says F13.
-        s.set_hotkey(HotkeyAction::Sound { id: "b".into() }, Some("F13".into()))
-            .unwrap();
+        s.set_hotkey(
+            HotkeyAction::Sound { id: "b".into() },
+            Some("F13".into()),
+            |_| Vec::new(),
+        )
+        .unwrap();
         a.favorite = true;
         let out = s.update_sound(a).unwrap();
         assert!(out.favorite);

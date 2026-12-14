@@ -263,8 +263,17 @@ impl AppState {
     /// Bundled voices first, then user imports.
     pub fn ai_models(&self) -> Vec<AiModelMeta> {
         let models_dir = self.store.lock().models_dir();
+        self.ai_models_in(&models_dir)
+    }
+
+    /// Same as [`Self::ai_models`] with the user models folder given, so it can
+    /// run while the store is locked.
+    pub fn ai_models_in(&self, models_dir: &Path) -> Vec<AiModelMeta> {
         let mut out = Vec::new();
-        for (dir, builtin) in [(&self.resources.ai_voices, true), (&models_dir, false)] {
+        for (dir, builtin) in [
+            (self.resources.ai_voices.as_path(), true),
+            (models_dir, false),
+        ] {
             match voxbox_rvc::list_models(dir) {
                 Ok(models) => out.extend(models.into_iter().map(|mut m| {
                     m.builtin = builtin;

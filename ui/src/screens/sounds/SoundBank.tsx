@@ -3,7 +3,7 @@ import type { HotkeyBinding, Sound } from "../../ipc/contract";
 import { useVox } from "../../state/store";
 import { onGridKeyDown } from "../../lib/gridNav";
 import { fold } from "../../lib/text";
-import { reconcileSoundHotkeys } from "../../lib/hotkeys";
+import { hotkeyBatchInOrder, liveBindings, reconcileSoundHotkeys } from "../../lib/hotkeys";
 import { PixelIcon } from "../../components/PixelIcon";
 import { Chips, EmptyState, IconButton } from "../../components/Controls";
 import { SoundEditPanel } from "./SoundEditPanel";
@@ -97,25 +97,58 @@ export function SoundBank({ query, onClearQuery, progress, onStarting, onRefused
     const entry = { patch };
     state.pending.push(entry);
     const shown = (): Sound => Object.assign({}, state.confirmed, ...state.pending.map((p) => p.patch));
-    setSnapshot((snap) => ({ ...snap, sounds: snap.sounds.map((x) => (x.id === id ? shown() : x)) }));
+    // The sounds as displayed: this one's saved fields with its pending changes,
+    // and every shortcut from the binding table (a saved Sound carries the key it
+    // had when saved, which Réglages may have given to another action since),
+    // except a shortcut edit of this sound still on its way.
+    const display = (snap: { sounds: Sound[] }, keys: HotkeyBinding[]): Sound[] => {
+      const pendingKey = state.pending.findLast((p) => p.patch.hotkey !== undefined)?.patch.hotkey;
+      return reconcileSoundHotkeys(
+        snap.sounds.map((x) => (x.id === id ? shown() : x)),
+        keys,
+      ).map((x) => (x.id === id && pendingKey !== undefined ? { ...x, hotkey: pendingKey } : x));
+    };
+    setSnapshot((snap) => ({ ...snap, sounds: display(snap, snap.hotkeys) }));
+    // A shortcut change takes its place in the shared hotkey queue now, at the
+    // click: a shortcut set meanwhile elsewhere (Réglages) is applied after it,
+    // never overtaken by this save once its other fields are saved.
+    let metadataSaved: (go: boolean) => void = () => {};
+    const metadataDone = new Promise<boolean>((resolve) => (metadataSaved = resolve));
+    const shortcutSlot =
+      patch.hotkey === undefined
+        ? undefined
+        : hotkeyBatchInOrder(backend, async () =>
+            (await metadataDone) ? call("set_hotkey", { action: { type: "sound", id }, accelerator: patch.hotkey ?? null }) : undefined,
+          );
     const run = state.chain.then(async () => {
-      const before = state.confirmed;
-      const saved = await call("update_sound", { sound: { ...before, ...patch } });
-      if (saved) state.confirmed = saved;
+      let go = false;
+      try {
+        const before = state.confirmed;
+        const saved = await call("update_sound", { sound: { ...before, ...patch } });
+        if (saved) state.confirmed = saved;
+        // update_sound leaves the shortcut alone: it has its own command.
+        // A shortcut in the patch is an explicit edit (see SoundEditPanel): it is
+        // applied once the other fields are saved, never skipped against a cache
+        // another screen may have made stale.
+        go = !!saved && patch.hotkey !== undefined;
+        return saved;
+      } finally {
+        metadataSaved(go);
+      }
+    }).then(async (saved) => {
       let hotkeys: HotkeyBinding[] | undefined;
-      // update_sound leaves the shortcut alone: it has its own command.
-      if (saved && patch.hotkey !== undefined && patch.hotkey !== before.hotkey) {
-        hotkeys = await call("set_hotkey", { action: { type: "sound", id }, accelerator: patch.hotkey });
-        if (hotkeys) state.confirmed = { ...state.confirmed, hotkey: patch.hotkey };
+      if (shortcutSlot) {
+        hotkeys = await shortcutSlot;
+        if (hotkeys && patch.hotkey !== undefined) state.confirmed = { ...state.confirmed, hotkey: patch.hotkey };
       }
       state.pending = state.pending.filter((p) => p !== entry);
       if (state.pending.length === 0 && writes.get(id) === state) writes.delete(id);
       setSnapshot((snap) => {
-        const keys = hotkeys ?? snap.hotkeys;
-        const next = snap.sounds.map((x) => (x.id === id ? shown() : x));
-        return { ...snap, hotkeys: keys, sounds: hotkeys ? reconcileSoundHotkeys(next, keys) : next };
+        const keys = hotkeys ? liveBindings(hotkeys, snap) : snap.hotkeys;
+        return { ...snap, hotkeys: keys, sounds: display(snap, keys) };
       });
-      return !!saved;
+      // A shortcut edit that could not be applied fails the save (the editor keeps it).
+      return !!saved && (!shortcutSlot || hotkeys !== undefined);
     });
     state.chain = run;
     return run;

@@ -458,6 +458,11 @@ export function createMockBackend(options: MockOptions = {}): MockBackend {
       return added;
     },
     set_hotkey: ({ action, accelerator }) => {
+      // Like the app: binding a deleted voice or sound is refused before anything changes.
+      if (accelerator && action.type === "voice" && !state.voices.some((v) => v.id === action.id))
+        throw new Error(`voix introuvable : ${action.id}`);
+      if (accelerator && action.type === "sound" && !state.sounds.some((x) => x.id === action.id))
+        throw new Error(`son introuvable : ${action.id}`);
       setHotkey(action, accelerator);
       return state.hotkeys;
     },
@@ -537,6 +542,8 @@ export function createMockBackend(options: MockOptions = {}): MockBackend {
       state.aiModels = state.aiModels.filter((x) => x.id !== id);
       const removed = new Set(state.voices.filter((v) => v.aiModelId === id).map((v) => v.id));
       state.voices = state.voices.filter((v) => !removed.has(v.id));
+      // Like the app (Store::forget_ai_model): their shortcuts go with them.
+      state.hotkeys = state.hotkeys.filter((h) => !(h.action.type === "voice" && removed.has(h.action.id)));
       if (removed.has(state.settings.activeVoiceId)) state.settings.activeVoiceId = "villager";
       return null;
     },

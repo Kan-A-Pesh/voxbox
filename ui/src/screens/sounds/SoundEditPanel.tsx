@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
 import type { Sound } from "../../ipc/contract";
 import { useVox } from "../../state/store";
 import { conflictFor, describeAction } from "../../lib/hotkeys";
@@ -26,11 +26,16 @@ export function SoundEditPanel({ sound, categories, onSave, onDelete, onClose }:
   const [nameError, setNameError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // A shortcut captured here is an explicit choice, even when it equals the one shown.
+  const [hotkeyTouched, setHotkeyTouched] = useState(false);
+  const captureSeq = useRef(0);
   const id = useId();
   // The panel owns these fields; loop and favorite are toggled on the pad meanwhile,
   // so they are always taken from the saved sound, never from this draft.
-  const owned = (s: Sound) => ({ name: s.name, category: s.category, volume: s.volume, color: s.color, hotkey: s.hotkey });
-  const dirty = JSON.stringify(owned(draft)) !== JSON.stringify(owned(sound));
+  // The shortcut is not one of them: it shows the sound's live shortcut until
+  // it is captured or cleared here, and only then is it sent.
+  const owned = (s: Sound) => ({ name: s.name, category: s.category, volume: s.volume, color: s.color });
+  const dirty = hotkeyTouched || JSON.stringify(owned(draft)) !== JSON.stringify(owned(sound));
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -40,7 +45,14 @@ export function SoundEditPanel({ sound, categories, onSave, onDelete, onClose }:
       return;
     }
     setSaving(true);
-    await onSave({ ...owned(draft), name, category: draft.category?.trim() || null });
+    // The shortcut is sent only when it was captured or cleared here: it is then
+    // always applied, even if it equals a key an older save set (another screen
+    // may have taken that key since). Otherwise saving never touches it.
+    const capture = captureSeq.current;
+    const ok = await onSave({ ...owned(draft), name, category: draft.category?.trim() || null, ...(hotkeyTouched ? { hotkey: draft.hotkey } : {}) });
+    // Done with that shortcut edit, unless it failed (kept for a retry) or another
+    // one was captured while this save ran (kept, it still has to be saved).
+    if (ok && captureSeq.current === capture) setHotkeyTouched(false);
     setSaving(false);
   }
 
@@ -98,8 +110,12 @@ export function SoundEditPanel({ sound, categories, onSave, onDelete, onClose }:
           <span className="label" id={`${id}-hk`}>Raccourci</span>
           <HotkeyCapture
             label={`Raccourci pour ${sound.name}`}
-            value={draft.hotkey}
-            onChange={(hotkey) => setDraft({ ...draft, hotkey })}
+            value={hotkeyTouched ? draft.hotkey : sound.hotkey}
+            onChange={(hotkey) => {
+              setDraft({ ...draft, hotkey });
+              setHotkeyTouched(true);
+              captureSeq.current += 1;
+            }}
             conflict={(acc) => {
               const c = conflictFor(snapshot.hotkeys, { type: "sound", id: sound.id }, acc);
               return c ? `Déjà utilisé par ${describeAction(c.action, snapshot)} : il sera réassigné.` : null;
@@ -116,7 +132,10 @@ export function SoundEditPanel({ sound, categories, onSave, onDelete, onClose }:
           <button type="submit" className="btn btn--primary" disabled={!dirty || saving}>
             {saving ? "Enregistrement…" : "Enregistrer"}
           </button>
-          <button type="button" className="btn btn--ghost" disabled={!dirty || saving} onClick={() => setDraft({ ...draft, ...owned(sound) })}>
+          <button type="button" className="btn btn--ghost" disabled={!dirty || saving} onClick={() => {
+              setDraft({ ...draft, ...owned(sound), hotkey: sound.hotkey });
+              setHotkeyTouched(false);
+            }}>
             Annuler
           </button>
         </div>
