@@ -123,6 +123,222 @@ describe("sound edit flow", () => {
     expect(await screen.findByRole("button", { name: "Jouer Oof Roblox" })).toHaveTextContent("Ctrl+Alt+O");
   });
 
+  it("a sound shortcut saved before a change made in Réglages never overtakes it", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("sounds");
+    const invoke = backend.invoke.bind(backend);
+    let release: () => void = () => {};
+    let held = true;
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd === "update_sound" && held) {
+        held = false;
+        // The sound's other fields take a while to save.
+        return new Promise((resolve) => (release = () => resolve(invoke(cmd as never, args as never))));
+      }
+      return invoke(cmd as never, args as never);
+    }) as typeof backend.invoke);
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const capture = within(panel).getByRole("button", { name: /Raccourci pour Oof/ });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F7", key: "F7" });
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    // Then, in Réglages, F7 goes to « Stopper les sons ».
+    await user.click(screen.getByRole("button", { name: "Réglages" }));
+    const stop = await screen.findByRole("button", { name: /^Raccourci pour Stopper les sons :/ });
+    await user.click(stop);
+    fireEvent.keyDown(stop, { code: "F7", key: "F7" });
+    release();
+    // The later change wins: F7 ends on « Stopper les sons », not on the sound.
+    await waitFor(async () => {
+      const { hotkeys } = await invoke("get_snapshot", {});
+      expect(hotkeys.filter((h) => h.accelerator === "F7")).toEqual([{ action: { type: "stopAllSounds" }, accelerator: "F7" }]);
+    });
+    expect(screen.getByRole("button", { name: /^Raccourci pour Stopper les sons :/ })).toHaveTextContent("F7");
+  });
+
+  it("a sound shortcut captured again after a change in Réglages is applied last", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("sounds");
+    const invoke = backend.invoke.bind(backend);
+    let release: () => void = () => {};
+    let held = true;
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd === "update_sound" && held) {
+        held = false;
+        return new Promise((resolve) => (release = () => resolve(invoke(cmd as never, args as never))));
+      }
+      return invoke(cmd as never, args as never);
+    }) as typeof backend.invoke);
+    const setF7 = async (capture: HTMLElement) => {
+      await user.click(capture);
+      fireEvent.keyDown(capture, { code: "F7", key: "F7" });
+    };
+    // 1. Oof gets F7 (its save is slow).
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    let panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    await setF7(within(panel).getByRole("button", { name: /^Raccourci pour Oof/ }));
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    // 2. In Réglages, F7 goes to « Stopper les sons ».
+    await user.click(screen.getByRole("button", { name: "Réglages" }));
+    await setF7(await screen.findByRole("button", { name: /^Raccourci pour Stopper les sons :/ }));
+    // 3. Back on Oof: F7 captured again, saved with a new name.
+    await user.click(screen.getByRole("button", { name: "Sons" }));
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    await setF7(within(panel).getByRole("button", { name: /^Raccourci pour Oof/ }));
+    const name = within(panel).getByLabelText("Nom");
+    await user.clear(name);
+    await user.type(name, "Oof 2");
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    release();
+    // The last request wins, in the app and on the pad.
+    await waitFor(async () => {
+      const { hotkeys } = await invoke("get_snapshot", {});
+      expect(hotkeys.filter((h) => h.accelerator === "F7")).toEqual([{ action: { type: "sound", id: "snd-oof" }, accelerator: "F7" }]);
+    });
+    expect(await screen.findByRole("button", { name: "Jouer Oof 2" })).toHaveTextContent("F7");
+  });
+
+  it("renaming a sound never takes back a shortcut Réglages gave away meanwhile", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("settings");
+    const invoke = backend.invoke.bind(backend);
+    const sent: unknown[] = [];
+    let release: () => void = () => {};
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd !== "set_hotkey") return invoke(cmd as never, args as never);
+      sent.push(args);
+      const out = invoke(cmd as never, args as never);
+      // The first answer (Réglages) arrives late.
+      return sent.length > 1 ? out : new Promise((resolve) => (release = () => resolve(out)));
+    }) as typeof backend.invoke);
+    // Corne de brume has Numpad1; Réglages gives it to « Stopper les sons ».
+    const stop = await screen.findByRole("button", { name: /^Raccourci pour Stopper les sons :/ });
+    await user.click(stop);
+    fireEvent.keyDown(stop, { code: "Numpad1", key: "1" });
+    await waitFor(() => expect(sent).toHaveLength(1));
+    // The sound editor opens before that answer, then the answer lands.
+    await user.click(screen.getByRole("button", { name: "Sons" }));
+    await user.click(await screen.findByRole("button", { name: "Modifier Corne de brume" }));
+    await act(async () => {
+      release();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const name = within(panel).getByLabelText("Nom");
+    await user.clear(name);
+    await user.type(name, "Corne 2");
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    expect(await screen.findByRole("button", { name: "Jouer Corne 2" })).not.toHaveTextContent("Numpad1");
+    // The rename sent no shortcut: « Stopper les sons » keeps Numpad1.
+    expect(sent).toHaveLength(1);
+    const { hotkeys } = await invoke("get_snapshot", {});
+    expect(hotkeys.filter((h) => h.accelerator === "Numpad1")).toEqual([{ action: { type: "stopAllSounds" }, accelerator: "Numpad1" }]);
+  });
+
+  it("a late answer to a rename does not show back a shortcut Réglages took since", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("sounds");
+    const invoke = backend.invoke.bind(backend);
+    let release: () => void = () => {};
+    let held = true;
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd !== "update_sound" || !held) return invoke(cmd as never, args as never);
+      held = false;
+      // Saved now (with Numpad1 still on the sound), answered late.
+      const out = invoke(cmd as never, args as never);
+      return new Promise((resolve) => (release = () => resolve(out)));
+    }) as typeof backend.invoke);
+    await user.click(await screen.findByRole("button", { name: "Modifier Corne de brume" }));
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const name = within(panel).getByLabelText("Nom");
+    await user.clear(name);
+    await user.type(name, "Corne 2");
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    await user.click(screen.getByRole("button", { name: "Réglages" }));
+    const stop = await screen.findByRole("button", { name: /^Raccourci pour Stopper les sons :/ });
+    await user.click(stop);
+    fireEvent.keyDown(stop, { code: "Numpad1", key: "1" });
+    await waitFor(() => expect(stop).toHaveTextContent("Numpad1"));
+    await user.click(screen.getByRole("button", { name: "Sons" }));
+    await act(async () => {
+      release();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(await screen.findByRole("button", { name: "Jouer Corne 2" })).not.toHaveTextContent("Numpad1");
+  });
+
+  it("a shortcut captured while a rename is saving is kept, still to be saved", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("sounds");
+    const invoke = backend.invoke.bind(backend);
+    let release: () => void = () => {};
+    let held = true;
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd !== "update_sound" || !held) return invoke(cmd as never, args as never);
+      held = false;
+      return new Promise((resolve) => (release = () => resolve(invoke(cmd as never, args as never))));
+    }) as typeof backend.invoke);
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const name = within(panel).getByLabelText("Nom");
+    await user.clear(name);
+    await user.type(name, "Oof 2");
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    const capture = within(panel).getByRole("button", { name: /^Raccourci pour Oof/ });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F8", key: "F8" });
+    await act(async () => {
+      release();
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    await waitFor(() => expect(within(panel).getByRole("button", { name: "Enregistrer" })).toBeEnabled());
+    expect(within(panel).getByRole("button", { name: /^Raccourci pour Oof/ })).toHaveTextContent("F8");
+  });
+
+  it("saving another sound keeps a shortcut still being saved on its pad", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("sounds");
+    const invoke = backend.invoke.bind(backend);
+    let release: () => void = () => {};
+    let held = true;
+    vi.spyOn(backend, "invoke").mockImplementation(((cmd: string, args: unknown) => {
+      if (cmd !== "set_hotkey" || !held) return invoke(cmd as never, args as never);
+      held = false;
+      return new Promise((resolve) => (release = () => resolve(invoke(cmd as never, args as never))));
+    }) as typeof backend.invoke);
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const capture = within(panel).getByRole("button", { name: /^Raccourci pour Oof/ });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F8", key: "F8" });
+    await user.click(within(panel).getByRole("button", { name: "Enregistrer" }));
+    expect(await screen.findByRole("button", { name: "Jouer Oof" })).toHaveTextContent("F8");
+    // Another sound is saved (one-click loop) while Oof's shortcut is on its way.
+    await user.click(screen.getByRole("button", { name: "Jouer Bruh en boucle" }));
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(screen.getByRole("button", { name: "Jouer Oof" })).toHaveTextContent("F8");
+    release();
+    await waitFor(async () => expect((await invoke("get_snapshot", {})).hotkeys).toContainEqual({ action: { type: "sound", id: "snd-oof" }, accelerator: "F8" }));
+  });
+
+  it("Annuler drops a captured shortcut: nothing left to save", async () => {
+    const user = userEvent.setup();
+    renderApp("sounds");
+    await user.click(await screen.findByRole("button", { name: "Modifier Oof" }));
+    const panel = screen.getByRole("complementary", { name: "Modifier le son" });
+    const capture = within(panel).getByRole("button", { name: /^Raccourci pour Oof/ });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F7", key: "F7" });
+    expect(within(panel).getByRole("button", { name: "Enregistrer" })).toBeEnabled();
+    await user.click(within(panel).getByRole("button", { name: "Annuler" }));
+    expect(within(panel).getByRole("button", { name: "Enregistrer" })).toBeDisabled();
+    expect(capture).not.toHaveTextContent("F7");
+  });
+
   it("loops a sound in one click from the bank, and lists favorites first", async () => {
     const user = userEvent.setup();
     const { callsOf } = renderApp("sounds");
@@ -796,6 +1012,11 @@ describe("AI voices", () => {
   });
 });
 
+/** Réglages › Raccourcis › Voix is folded by default. */
+async function openVoiceHotkeys() {
+  fireEvent.click(await screen.findByRole("button", { name: /raccourcis? sur \d+ voix/ }));
+}
+
 describe("settings", () => {
   it("shows the VB-Cable attribution with its link", async () => {
     renderApp("settings");
@@ -1051,5 +1272,177 @@ describe("settings", () => {
       expect(callsOf("set_hotkey").at(-1)?.args).toEqual({ action: { type: "stopAllSounds" }, accelerator: "F9" }),
     );
     expect(capture).toHaveTextContent("F9");
+  });
+
+  it("folds the voice shortcuts: closed by default, with how many voices have one", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("settings");
+    const { voices, hotkeys } = await backend.invoke("get_snapshot", {});
+    const bound = hotkeys.filter((h) => h.action.type === "voice").length;
+    const toggle = await screen.findByRole("button", { name: new RegExp(`${bound} raccourcis? sur ${voices.length} voix`) });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("list", { name: "Voix" })).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(within(screen.getByRole("list", { name: "Voix" })).getAllByRole("listitem")).toHaveLength(voices.length);
+    await user.click(toggle);
+    expect(screen.queryByRole("list", { name: "Voix" })).not.toBeInTheDocument();
+  });
+
+  it("changes, removes and clears voice hotkeys from the settings", async () => {
+    const user = userEvent.setup();
+    const { callsOf } = renderApp("settings");
+    await openVoiceHotkeys();
+    const first = BUILTIN_PRESETS[0]!;
+    const capture = await screen.findByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${first.name} » : Ctrl\\+Alt\\+1`) });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F8", key: "F8" });
+    await waitFor(() =>
+      expect(callsOf("set_hotkey").at(-1)?.args).toEqual({ action: { type: "voice", id: first.id }, accelerator: "F8" }),
+    );
+    expect(capture).toHaveTextContent("F8");
+
+    await user.click(screen.getByRole("button", { name: `Retirer le raccourci (Raccourci pour Voix « ${first.name} »)` }));
+    await waitFor(() =>
+      expect(callsOf("set_hotkey").at(-1)?.args).toEqual({ action: { type: "voice", id: first.id }, accelerator: null }),
+    );
+    expect(capture).toHaveTextContent("Aucun");
+
+    await user.click(screen.getByRole("button", { name: "Retirer tous les raccourcis des voix" }));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retirer tous les raccourcis des voix" })).not.toBeInTheDocument());
+    expect(within(screen.getByRole("list", { name: "Voix" })).queryByText(/Ctrl\+Alt\+\d/)).not.toBeInTheDocument();
+    // Global shortcuts are untouched.
+    expect(screen.getByRole("button", { name: /^Raccourci pour Stopper les sons :/ })).toHaveTextContent("Ctrl+Alt+S");
+  });
+
+  it("also clears a voice shortcut whose save was still in flight when « tout retirer » was clicked", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("settings");
+    await openVoiceHotkeys();
+    const invoke = backend.invoke.bind(backend);
+    const start = await backend.invoke("get_snapshot", {});
+    const unbound = start.voices.find((v) => !start.hotkeys.some((h) => h.action.type === "voice" && h.action.id === v.id))!;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    vi.spyOn(backend, "invoke").mockImplementation((async (cmd: string, args: { accelerator?: unknown }) => {
+      if (cmd === "set_hotkey" && args.accelerator === "F7") await held;
+      return invoke(cmd as never, args as never);
+    }) as typeof backend.invoke);
+
+    const capture = await screen.findByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${unbound.name} » :`) });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F7", key: "F7" });
+    await user.click(screen.getByRole("button", { name: "Retirer tous les raccourcis des voix" }));
+    release();
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retirer tous les raccourcis des voix" })).not.toBeInTheDocument());
+    const final = await invoke("get_snapshot", {});
+    expect(final.hotkeys.filter((h) => h.action.type === "voice")).toEqual([]);
+    expect(capture).toHaveTextContent("Aucun");
+  });
+
+  it("a late shortcut answer does not bring back a voice deleted meanwhile", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("settings");
+    await openVoiceHotkeys();
+    const invoke = backend.invoke.bind(backend);
+    const start = await backend.invoke("get_snapshot", {});
+    const victim = start.voices.find((v) => v.aiModelId && !start.aiModels.find((m) => m.id === v.aiModelId)?.builtin)
+      ?? start.voices.find((v) => !v.builtin)!;
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    let answered = false;
+    vi.spyOn(backend, "invoke").mockImplementation((async (cmd: string, args: { accelerator?: unknown }) => {
+      const out = await invoke(cmd as never, args as never);
+      if (cmd === "set_hotkey" && args.accelerator === "F7") {
+        answered = true;
+        await held; // the answer is late
+      }
+      return out;
+    }) as typeof backend.invoke);
+
+    const capture = await screen.findByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${victim.name} » :`) });
+    await user.click(capture);
+    fireEvent.keyDown(capture, { code: "F7", key: "F7" });
+    await waitFor(() => expect(answered).toBe(true));
+    // Deleted elsewhere while the answer is on its way; the app pushes its new state.
+    act(() =>
+      backend.simulateExternalChange((s) => {
+        s.voices = s.voices.filter((v) => v.id !== victim.id);
+        s.hotkeys = s.hotkeys.filter((h) => !(h.action.type === "voice" && h.action.id === victim.id));
+      }),
+    );
+    await waitFor(() => expect(screen.queryByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${victim.name} »`) })).not.toBeInTheDocument());
+    // The shortcut count of the voices, as shown before the late answer lands.
+    const count = () => screen.getByRole("button", { name: /raccourcis? sur \d+ voix/ }).textContent;
+    const before = count();
+    await act(async () => {
+      release();
+      await held;
+      // Let the answer go through the queue and be applied.
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    // The count did not take the deleted voice's binding back.
+    expect(count()).toBe(before);
+    expect(screen.queryByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${victim.name} »`) })).not.toBeInTheDocument();
+    // The answer (taken before the deletion) still listed it: if it were kept, F7
+    // would be announced as taken by the deleted voice.
+    vi.mocked(backend.invoke).mockImplementation(invoke as typeof backend.invoke);
+    const stop = screen.getByRole("button", { name: /^Raccourci pour Stopper les sons :/ });
+    await user.click(stop);
+    fireEvent.keyDown(stop, { code: "F7", key: "F7" });
+    await waitFor(() => expect(stop).toHaveTextContent("F7"));
+    expect(screen.queryByText(/^Pris par/)).not.toBeInTheDocument();
+  });
+
+  it("removes voice hotkeys one at a time, after edits already sent, and stops at the first refusal", async () => {
+    const user = userEvent.setup();
+    const { backend } = renderApp("settings");
+    await openVoiceHotkeys();
+    const invoke = backend.invoke.bind(backend);
+    const start = await backend.invoke("get_snapshot", {});
+    const voiceIds = start.hotkeys.flatMap((h) => (h.action.type === "voice" ? [h.action.id] : []));
+    const nameOf = (id: string) => start.voices.find((v) => v.id === id)!.name;
+    expect(voiceIds.length).toBeGreaterThan(3);
+    const [firstId, secondId, thirdId] = voiceIds as [string, string, string];
+    let releaseFirst!: () => void;
+    const firstHeld = new Promise<void>((r) => (releaseFirst = r));
+    const requests: { action: { id?: string }; accelerator: string | null }[] = [];
+    vi.spyOn(backend, "invoke").mockImplementation((async (cmd: string, args: { action: { id?: string }; accelerator: string | null }) => {
+      if (cmd === "set_hotkey") requests.push(args);
+      if (cmd === "set_hotkey" && args.accelerator === null && args.action?.id === firstId) await firstHeld;
+      if (cmd === "set_hotkey" && args.accelerator === null && args.action?.id === thirdId) throw new Error("Écriture de hotkeys.json impossible");
+      return invoke(cmd as never, args as never);
+    }) as typeof backend.invoke);
+    // Requests as they leave the UI (the mock only records them once answered).
+    const sent = () => requests;
+
+    await user.click(await screen.findByRole("button", { name: "Retirer tous les raccourcis des voix" }));
+    await waitFor(() => expect(sent()).toHaveLength(1));
+    // The first removal is unanswered: nothing else is sent meanwhile.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(sent()).toEqual([{ action: { type: "voice", id: firstId }, accelerator: null }]);
+    // A shortcut edited meanwhile waits behind the queued removals, so it is kept.
+    const second = screen.getByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${nameOf(secondId)} » :`) });
+    await user.click(second);
+    fireEvent.keyDown(second, { code: "F8", key: "F8" });
+    expect(sent()).toHaveLength(1);
+
+    releaseFirst();
+    await waitFor(() => expect(screen.getByText("Écriture de hotkeys.json impossible")).toBeInTheDocument());
+    // Exactly first, second, third (refused); nothing after the refusal.
+    await waitFor(() => expect(sent()).toHaveLength(4));
+    // First, second, third (refused), then the edit; no removal after the refusal.
+    expect(sent().map((a) => [a.action.id, a.accelerator])).toEqual([
+      [firstId, null],
+      [secondId, null],
+      [thirdId, null],
+      [secondId, "F8"],
+    ]);
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    expect(sent()).toHaveLength(4);
+    const voices = within(screen.getByRole("list", { name: "Voix" }));
+    expect(voices.getByRole("button", { name: `Raccourci pour Voix « ${nameOf(firstId)} » : aucun` })).toBeInTheDocument();
+    expect(voices.getByRole("button", { name: `Raccourci pour Voix « ${nameOf(secondId)} » : F8` })).toBeInTheDocument();
+    expect(voices.getByRole("button", { name: new RegExp(`^Raccourci pour Voix « ${nameOf(thirdId)} » : Ctrl`) })).toBeInTheDocument();
   });
 });

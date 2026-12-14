@@ -55,6 +55,15 @@ describe("mock backend honours the IPC contract", () => {
     }
   });
 
+  it("refuses to bind a deleted voice or sound and leaves the previous owner alone", async () => {
+    const b = make();
+    await expect(b.invoke("set_hotkey", { action: { type: "voice", id: "gone" }, accelerator: "Ctrl+Alt+V" })).rejects.toThrow(/introuvable/);
+    await expect(b.invoke("set_hotkey", { action: { type: "sound", id: "gone" }, accelerator: "Ctrl+Alt+V" })).rejects.toThrow(/introuvable/);
+    const snap = await b.invoke("get_snapshot", {});
+    expect(snap.hotkeys.find((h) => h.action.type === "toggleVoice")?.accelerator).toBe("Ctrl+Alt+V");
+    await expect(b.invoke("set_hotkey", { action: { type: "voice", id: "gone" }, accelerator: null })).resolves.toBeDefined();
+  });
+
   it("lists devices including the VB-Cable input", async () => {
     const devices = await make().invoke("list_devices", {});
     expect(devices.outputs.some((d) => d.isCable && d.name === "CABLE Input (VB-Audio Virtual Cable)")).toBe(true);
@@ -172,8 +181,13 @@ describe("mock backend honours the IPC contract", () => {
     expect(progress.length).toBeGreaterThan(3);
     const snap = await b.invoke("get_snapshot", {});
     expect(snap.voices.some((v) => v.aiModelId === meta.id && v.category === "ai")).toBe(true);
+    const voiceId = snap.voices.find((v) => v.aiModelId === meta.id)?.id ?? "";
+    await b.invoke("set_hotkey", { action: { type: "voice", id: voiceId }, accelerator: "F20" });
     await b.invoke("delete_ai_model", { id: meta.id });
-    expect((await b.invoke("get_snapshot", {})).voices.some((v) => v.aiModelId === meta.id)).toBe(false);
+    const gone = await b.invoke("get_snapshot", {});
+    expect(gone.voices.some((v) => v.aiModelId === meta.id)).toBe(false);
+    // Its shortcut goes with it, like in the app.
+    expect(gone.hotkeys.some((h) => h.action.type === "voice" && h.action.id === voiceId)).toBe(false);
     await expect(b.invoke("import_ai_model", { pthPath: "C:\\m\\x.onnx", indexPath: null, name: "X" })).rejects.toThrow(/\.pth/);
     await expect(b.invoke("delete_ai_model", { id: "vctk-p231" })).rejects.toThrow();
   });
